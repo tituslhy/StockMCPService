@@ -9,6 +9,8 @@ portfolio tracker, or a multi‑ticker comparison — and get back a real charte
 Market data comes from [yfinance](https://pypi.org/project/yfinance/) (Yahoo
 Finance). No API keys, no database — holdings live in memory for the session.
 
+![Price history dashboard rendered in the Claude desktop app](images/stock_mcp_1.png)
+
 ---
 
 ## Contents
@@ -19,6 +21,7 @@ Finance). No API keys, no database — holdings live in memory for the session.
 - [Setup](#setup)
 - [Connect it to the Claude desktop app (stdio)](#connect-it-to-the-claude-desktop-app-stdio)
 - [Example queries & expected results](#example-queries--expected-results)
+- [Screenshots](#screenshots)
 - [Architecture (brief)](#architecture-brief)
 - [Development](#development)
 - [Project layout](#project-layout)
@@ -102,6 +105,9 @@ Because you're running locally, **stdio is the right transport** — Claude laun
 
 ### 1. Find your Claude config file
 
+The easiest way is **Claude desktop → Settings → Developer → Edit Config**. Or
+open it directly:
+
 - **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
 - **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
 
@@ -109,35 +115,44 @@ Because you're running locally, **stdio is the right transport** — Claude laun
 
 ### 2. Add this server
 
-```jsonc
+Point Claude straight at the project's virtualenv Python (created by `uv sync`).
+Replace `/absolute/path/to/StockMCPService` with where you cloned the repo:
+
+```json
 {
   "mcpServers": {
-    "stock-mcp": {
-      "command": "uv",
-      "args": [
-        "--directory",
-        "/Users/tituslim/Documents/2. Personal Learning Folder/Personal Projects/StockMCPService",
-        "run",
-        "python",
-        "main.py"
-      ]
+    "stock": {
+      "command": "/absolute/path/to/StockMCPService/.venv/bin/python",
+      "args": ["/absolute/path/to/StockMCPService/main.py"]
     }
   }
 }
 ```
 
 Notes:
-- The `--directory` flag points `uv` at this project regardless of where Claude
-  launches it from. Keep the absolute path (spaces are fine inside the JSON
-  string). Adjust it if you move the project.
-- If `uv` isn't on Claude's `PATH`, use its full path as `"command"` (find it with
-  `which uv`), e.g. `"/Users/tituslim/.local/bin/uv"`.
+- If the file already has other servers under `mcpServers`, add `"stock"` next
+  to them (mind the comma) rather than replacing the whole file.
+- Use **absolute paths**. The Claude desktop app doesn't inherit your shell's
+  `PATH`, so a bare `python` or `uv` may not be found. Spaces in the path are
+  fine inside the JSON string.
+- On Windows the interpreter is at `.venv\Scripts\python.exe`.
+- Prefer `uv`? This also works, as long as `"command"` is the full path from
+  `which uv`:
+  ```json
+  "command": "/full/path/to/uv",
+  "args": ["--directory", "/absolute/path/to/StockMCPService", "run", "python", "main.py"]
+  ```
 
 ### 3. Restart Claude
 
-Fully quit and reopen the Claude desktop app. The four tools should appear in the
-tools/menu (look for the MCP/tools indicator). When Claude calls one, the
-dashboard renders inline.
+Fully quit (**Cmd+Q** on macOS — closing the window isn't enough) and reopen the
+Claude desktop app. The four tools should appear under `stock` in the tools
+menu. When Claude calls one, the dashboard renders inline.
+
+If the server doesn't show up, check **Settings → Developer** for its status, or
+the log at `~/Library/Logs/Claude/mcp-server-stock.log` (macOS). A
+"Duplicate list_tools component 'tool:search_tickers'" warning in that log is
+expected and harmless.
 
 > **Rendering note:** these tools return prefab UI "apps." Seeing them as live
 > dashboards requires a Claude surface with interactive‑app/MCP‑UI rendering
@@ -217,6 +232,20 @@ to expect on screen.
 
 ---
 
+## Screenshots
+
+`price_history` for AAPL over 6 months, rendered in the Claude desktop app:
+
+| Metrics + close-price chart | Volume chart + OHLCV table | Paginated table + Claude's reply |
+|---|---|---|
+| ![Metrics and close price chart](images/stock_mcp_1.png) | ![Volume chart and price table](images/stock_mcp_2.png) | ![Paginated table and Claude's reply](images/stock_mcp_3.png) |
+
+Note in the last shot that Claude doesn't narrate the numbers: the data goes to
+the dashboard, not back to the model (see
+[above](#important-every-tool-returns-a-ui-app-not-a-text-reply)).
+
+---
+
 ## Architecture (brief)
 
 - `main.py` — composes everything into one server:
@@ -266,8 +295,9 @@ StockMCPService/
 │   ├── portfolio.py            # FastMCPApp: portfolio_dashboard (+ UI-only backends)
 │   └── compare.py              # FastMCPApp: compare_dashboard (+ UI-only backends)
 ├── tests/                      # pytest suite + conftest network guard
+├── images/                     # screenshots used in this README
 ├── pyproject.toml              # deps + tooling config
-└── prd.md / activity.md        # product spec + build log
+└── uv.lock                     # pinned dependency versions
 ```
 
 ---
