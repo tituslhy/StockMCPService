@@ -1,0 +1,3 @@
+[submodule "didactic-waddle"]
+	path = didactic-waddle
+	url = https://github.com/tituslhy/didactic-waddle.git
