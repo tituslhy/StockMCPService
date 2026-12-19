@@ -7,7 +7,8 @@ portfolio tracker, or a multi‑ticker comparison — and get back a real charte
 (powered by [prefab‑ui](https://pypi.org/project/prefab-ui/)), not a wall of text.
 
 Market data comes from [yfinance](https://pypi.org/project/yfinance/) (Yahoo
-Finance). No API keys, no database — holdings live in memory for the session.
+Finance). No API keys, no database — portfolio holdings live in memory for the
+session, and the compare list is saved to a small JSON file.
 
 ![Price history dashboard rendered in the Claude desktop app](images/stock_mcp_1.png)
 
@@ -58,6 +59,12 @@ This is the part to understand for a good demo.
   are **not exposed to Claude**; they are invoked by the dashboard itself when you
   click "Add", "Remove", or "Search", and their results flow back into the UI to
   update P&L, allocation, correlations, etc. You won't see them as text replies.
+  (The compare app also has a UI‑only `render_results` backend that returns a
+  chart/table *view* rather than data: Prefab fixes chart series and table
+  columns when a view is built, so the compare dashboard rebuilds that section on
+  the server after every add/remove and swaps it into a `Slot`. And a UI‑only
+  `get_snapshot`, which the dashboard calls when it loads so it shows the saved
+  list.)
 
 So: **Claude → renders a dashboard. You → interact with the dashboard.** There is
 no model‑visible tool in this project that returns a plain‑text/data answer to
@@ -244,6 +251,15 @@ Note in the last shot that Claude doesn't narrate the numbers: the data goes to
 the dashboard, not back to the model (see
 [above](#important-every-tool-returns-a-ui-app-not-a-text-reply)).
 
+`compare_dashboard` with AAPL and MSFT, rendered in the Claude desktop app:
+
+| Empty state | Chart + correlation | Key stats |
+|---|---|---|
+| ![Empty compare dashboard](images/compare_1_empty.png) | ![Performance chart and correlation table](images/compare_3_chart_and_correlation.png) | ![Key stats table](images/compare_4_key_stats.png) |
+
+The chart and tables appear (and update) as you add or remove tickers, with no
+need to reopen the dashboard.
+
 ---
 
 ## Architecture (brief)
@@ -304,9 +320,19 @@ StockMCPService/
 
 ## Notes & constraints
 
-- **No persistence:** portfolio holdings and the compare set are in‑memory for the
-  session and reset when the server restarts. This is intentional (a demo of
-  FastMCP + prefab‑ui interaction patterns).
+- **Portfolio holdings are in‑memory:** they reset when the server restarts. This
+  is intentional (a demo of FastMCP + prefab‑ui interaction patterns).
+- **The compare list is saved to disk** at `~/.stock_mcp/compare.json` (override
+  with the `STOCK_MCP_COMPARE_FILE` environment variable). It survives restarts,
+  and it is shared by every server process: Claude Desktop can start more than
+  one copy of the server, and each copy has its own memory. Delete the file to
+  start over. Writes are "last write wins", which is fine for one person.
+- **Dashboards refresh themselves when they load.** A host reloads a widget from
+  the tool result it stored when the widget was first drawn (for example when you
+  switch to another chat and back), so the compare dashboard re‑fetches the
+  saved list on mount rather than showing that original, possibly empty, list.
+- **Restart Claude after changing the server code, and test in a new chat.** A
+  dashboard already in a chat keeps the layout it was first drawn with.
 - **No secrets:** no auth, no API keys. yfinance is the only external dependency.
 - **Inputs are validated** before any network call; tickers and date ranges are
   never hardcoded.

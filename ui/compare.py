@@ -3,23 +3,35 @@
 Exposes a `FastMCPApp` ("Compare") that lets a user build a set of ticker
 symbols, search for additional tickers, and view a normalized performance
 chart, a return-correlation matrix, and per-ticker key stats over a fixed
-lookback window. The compared-ticker set is held **in memory only** for the
-lifetime of the process -- there is no persistence by design, and this
-module is not thread-safe (a single shared `list` is mutated directly by
-backend tool calls).
+lookback window.
+
+The compared-ticker set is saved to a small JSON file (see `_state_file`) so
+it survives server restarts, and so every server process the host starts
+(Claude Desktop may start more than one) sees the same list. The file is
+re-read on every tool call. The dashboard also refreshes itself from the
+server when it mounts, because a host reloads a widget from the tool result
+it stored when the widget was first rendered.
+
+Concurrency is "last write wins": fine for one person clicking one button at
+a time, not for many users.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
+import logging
 import math
+import os
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Literal, TypedDict
 
 import numpy as np
 import pandas as pd
 from fastmcp import FastMCPApp
 from prefab_ui import PrefabApp
-from prefab_ui.actions import SetState, ShowToast
+from prefab_ui.actions import Action, SetState, ShowToast
 from prefab_ui.actions.mcp import CallTool
 from prefab_ui.components import (
     Badge,
@@ -30,10 +42,11 @@ from prefab_ui.components import (
     Input,
     Row,
     Separator,
+    Slot,
     Text,
 )
 from prefab_ui.components.charts import ChartSeries, LineChart
-from prefab_ui.components.control_flow import ForEach, If
+from prefab_ui.components.control_flow import Else, ForEach, If
 from prefab_ui.rx import RESULT, STATE
 
 from tools._data import (
@@ -90,12 +103,19 @@ class CompareSnapshot(TypedDict):
 # Module state
 # --------------------------------------------------------------------------- #
 
-#: In-memory ordered set of normalized ticker symbols to compare.
-#:
-#: NOTE: This is module-level, in-memory, and NOT thread-safe. It is
-#: intentionally non-persistent -- the compare set resets whenever the
-#: process restarts. This is by design for a single-session demo app.
+logger = logging.getLogger(__name__)
+
+#: Ordered set of normalized ticker symbols to compare. This is the
+#: in-process copy of the saved file: call `_load_compare_set()` before
+#: reading it and `_save_compare_set()` after changing it. Not thread-safe.
 _COMPARE_SET: list[str] = []
+
+#: Environment variable that overrides where the compare set is saved.
+#: The test suite points it at a temporary directory.
+STATE_FILE_ENV: str = "STOCK_MCP_COMPARE_FILE"
+
+#: Default save location for the compare set.
+DEFAULT_STATE_FILE: Path = Path.home() / ".stock_mcp" / "compare.json"
 
 #: Default lookback window (in days) used when computing the compare
 #: snapshot. The effective range is always resolved at call-time relative
@@ -107,12 +127,81 @@ _DEFAULT_LOOKBACK_DAYS: int = 180
 _SHORT_HORIZON_DAYS: int = 180
 
 
-def reset_compare() -> None:
-    """Clear the compared-ticker set.
+def _state_file() -> Path:
+    """Return where the compare set is saved (resolved at call time)."""
+    override = os.environ.get(STATE_FILE_ENV)
+    return Path(override) if override else DEFAULT_STATE_FILE
 
-    Test helper only -- not exposed as an `@app.tool()`.
+
+def _load_compare_set() -> None:
+    """Refresh `_COMPARE_SET` in place from the saved file.
+
+    A missing file means an empty set. An unreadable or malformed file is
+    logged and treated as empty rather than crashing the dashboard; invalid
+    or duplicate symbols in it are skipped.
+    """
+    path = _state_file()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        _COMPARE_SET.clear()
+        return
+    except (OSError, ValueError) as exc:
+        logger.warning("Ignoring unreadable compare file %s: %s", path, exc)
+        _COMPARE_SET.clear()
+        return
+
+    symbols = raw.get("symbols") if isinstance(raw, dict) else None
+    if not isinstance(symbols, list):
+        logger.warning("Ignoring malformed compare file %s", path)
+        _COMPARE_SET.clear()
+        return
+
+    loaded: list[str] = []
+    for item in symbols:
+        if not isinstance(item, str):
+            continue
+        try:
+            normalized = validate_ticker(item)
+        except InvalidTickerError:
+            continue
+        if normalized not in loaded:
+            loaded.append(normalized)
+    _COMPARE_SET[:] = loaded
+
+
+def _save_compare_set() -> None:
+    """Write `_COMPARE_SET` to the saved file.
+
+    Writes to a temporary file first and then renames it over the old one,
+    so a crash mid-write can't leave a half-written file. A failed save is
+    logged, not raised: the in-process list still works for this session.
+    """
+    path = _state_file()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(
+            json.dumps({"symbols": list(_COMPARE_SET)}, indent=2), encoding="utf-8"
+        )
+        os.replace(tmp, path)
+    except OSError as exc:
+        logger.warning("Could not save compare file %s: %s", path, exc)
+        # Best-effort cleanup; it can fail for the same reason the save did.
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def reset_compare() -> None:
+    """Clear the compared-ticker set and delete its saved file.
+
+    Test helper only -- not exposed as an `@app.tool()`. The test suite
+    points `STOCK_MCP_COMPARE_FILE` at a temporary directory first, so this
+    never touches a real saved list.
     """
     _COMPARE_SET.clear()
+    with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+        _state_file().unlink()
 
 
 compare_app: FastMCPApp = FastMCPApp("Compare")
@@ -472,8 +561,10 @@ def add_ticker(symbol: str) -> CompareSnapshot:
         InvalidTickerError: If `symbol` has an invalid format.
     """
     normalized = validate_ticker(symbol)
+    _load_compare_set()
     if normalized not in _COMPARE_SET:
         _COMPARE_SET.append(normalized)
+        _save_compare_set()
     return _compare_snapshot()
 
 
@@ -492,8 +583,27 @@ def remove_ticker(symbol: str) -> CompareSnapshot:
         InvalidTickerError: If `symbol` has an invalid format.
     """
     normalized = validate_ticker(symbol)
+    _load_compare_set()
     if normalized in _COMPARE_SET:
         _COMPARE_SET.remove(normalized)
+        _save_compare_set()
+    return _compare_snapshot()
+
+
+@compare_app.tool()
+def get_snapshot() -> CompareSnapshot:
+    """Return the snapshot for the saved compare set (UI-only backend tool).
+
+    The dashboard calls this when it mounts. A host reloads a widget from
+    the tool result it stored when the widget was first rendered (e.g. when
+    you switch to another chat and back), so without this the widget would
+    show that original, possibly empty, list while the server holds the
+    current one.
+
+    Returns:
+        The current `CompareSnapshot`.
+    """
+    _load_compare_set()
     return _compare_snapshot()
 
 
@@ -543,6 +653,120 @@ def search_tickers(query: str) -> list[dict[str, str]]:
     ]
 
 
+def _results_view(snapshot: CompareSnapshot) -> None:
+    """Build the chart and table sections for a snapshot.
+
+    Must be called inside an active Prefab layout context (a `with` block).
+    Renders nothing unless `snapshot["status"] == "ok"` (at least 2 tickers
+    with overlapping price data).
+
+    The chart series and the correlation-table columns depend on *which*
+    tickers are compared, and Prefab fixes those at build time. So this view
+    can't be bound to reactive state. Instead it is rebuilt on the server
+    (see `render_results`) and swapped into a `Slot` whenever the ticker set
+    changes.
+    """
+    if snapshot["status"] != "ok":
+        return
+    Separator()
+    Text("Normalized Performance (% from start)")
+    LineChart(
+        data=snapshot["performance"],  # type: ignore[arg-type]
+        series=[
+            ChartSeries(data_key=symbol, label=symbol)  # type: ignore[call-arg]
+            for symbol in snapshot["performance_series"]
+        ],
+        x_axis="date",  # type: ignore[call-arg]
+        show_legend=True,  # type: ignore[call-arg]
+        show_dots=False,  # type: ignore[call-arg]
+    )
+
+    Separator()
+    Text("Return Correlation")
+    if snapshot["correlation_note"]:
+        Text(snapshot["correlation_note"])
+    DataTable(
+        columns=[DataTableColumn(key="ticker", header="Ticker")]
+        + [
+            DataTableColumn(key=symbol, header=symbol, format="number:2")
+            for symbol in snapshot["correlation_columns"]
+        ],
+        rows=snapshot["correlation_matrix"],  # type: ignore[arg-type]
+    )
+
+    Separator()
+    Text("Key Stats")
+    DataTable(
+        columns=[
+            DataTableColumn(key="symbol", header="Symbol"),
+            DataTableColumn(
+                key="latest_close",
+                header="Latest Close",
+                format="currency",
+            ),
+            DataTableColumn(
+                key="period_return_pct",
+                header="Period Return %",
+                format="number:2",
+            ),
+            DataTableColumn(
+                key="annualized_volatility_pct",
+                header="Annualized Volatility %",
+                format="number:2",
+            ),
+            DataTableColumn(
+                key="max_drawdown_pct",
+                header="Max Drawdown %",
+                format="number:2",
+            ),
+            DataTableColumn(key="best_day_pct", header="Best Day %", format="number:2"),
+            DataTableColumn(
+                key="worst_day_pct", header="Worst Day %", format="number:2"
+            ),
+        ],
+        rows=snapshot["stats"],  # type: ignore[arg-type]
+    )
+
+
+@compare_app.tool()
+def render_results(snapshot: CompareSnapshot) -> PrefabApp:
+    """Build the charts/tables view for a snapshot (UI-only backend tool).
+
+    Called by the dashboard after every add/remove, with the snapshot that
+    `add_ticker`/`remove_ticker` just returned, so no prices are re-fetched.
+
+    Args:
+        snapshot: A `CompareSnapshot` as returned by `add_ticker` or
+            `remove_ticker`.
+
+    Returns:
+        A `PrefabApp` whose view holds the performance chart and the
+        correlation/stats tables (empty when the snapshot isn't "ok").
+    """
+    with Column(gap=4) as view:
+        _results_view(snapshot)
+    return PrefabApp(view=view)
+
+
+def _on_snapshot() -> list[Action]:
+    """Actions to run after a tool returns a fresh `CompareSnapshot`.
+
+    Updates the reactive `compare` state (ticker badges, status message),
+    then asks the server to rebuild the chart/table view into the `results`
+    slot.
+    """
+    return [
+        SetState("compare", RESULT),
+        CallTool(
+            render_results,
+            arguments={"snapshot": RESULT},
+            # `RESULT` is the whole `PrefabApp` envelope; a `Slot` only renders
+            # a bare component node, so store its `view`.
+            on_success=SetState("results", RESULT.view),
+        ),
+    ]
+
+
 # --------------------------------------------------------------------------- #
 # UI entry point
 # --------------------------------------------------------------------------- #
@@ -560,9 +784,16 @@ def compare_dashboard() -> PrefabApp:
         per-ticker key-stats table. Renders correctly for both empty and
         populated compare sets.
     """
+    _load_compare_set()
     snapshot = _compare_snapshot()
 
-    with PrefabApp(state={"compare": snapshot, "search_results": []}) as app:
+    with PrefabApp(
+        state={"compare": snapshot, "search_results": [], "results": None},
+        # The host may later reload this widget from the result stored now
+        # (switching chats and back), which would show this snapshot again.
+        # Re-fetching on mount brings it up to date with the saved list.
+        on_mount=CallTool(get_snapshot, on_success=_on_snapshot()),
+    ) as app:
         with Column(gap=4, css_class="p-6"):
             # ----------------------------------------------------------- #
             # Add ticker form
@@ -578,7 +809,7 @@ def compare_dashboard() -> PrefabApp:
                     on_click=CallTool(
                         add_ticker,
                         arguments={"symbol": ticker_in.rx},
-                        on_success=SetState("compare", RESULT),
+                        on_success=_on_snapshot(),
                         on_error=ShowToast("{{ $error }}", variant="error"),  # type: ignore[call-arg]
                     ),
                 )
@@ -601,8 +832,14 @@ def compare_dashboard() -> PrefabApp:
                         on_error=ShowToast("{{ $error }}", variant="error"),  # type: ignore[call-arg]
                     ),
                 )
+            # Show the backend's verdict, not just the symbol: a "not_found"
+            # result used to render as a plain `ZZZZ` badge, which looked
+            # exactly like a successful search.
             with ForEach("search_results") as result:
-                Badge(result.symbol)  # type: ignore[attr-defined,call-overload]
+                with If(result.status == "found"):  # type: ignore[attr-defined]
+                    Badge(result.message, variant="success")  # type: ignore[attr-defined,call-overload]
+                with Else():
+                    Badge(result.message, variant="destructive")  # type: ignore[attr-defined,call-overload]
 
             Separator()
 
@@ -620,7 +857,7 @@ def compare_dashboard() -> PrefabApp:
                         on_click=CallTool(
                             remove_ticker,
                             arguments={"symbol": sym},  # type: ignore[dict-item]
-                            on_success=SetState("compare", RESULT),
+                            on_success=_on_snapshot(),
                         ),
                     )
 
@@ -649,71 +886,11 @@ def compare_dashboard() -> PrefabApp:
                     Text(STATE.compare.message)  # type: ignore[arg-type]
 
             # ----------------------------------------------------------- #
-            # Charts / tables -- LITERAL call-time snapshot data, same
-            # non-reactive pattern as the portfolio allocation BarChart.
-            # These sections only render when the snapshot is "ok" (i.e.
-            # at least 2 tickers with >=2 overlapping price observations).
+            # Charts / tables -- rebuilt server-side after every add/remove
+            # and swapped in via the `results` slot. The children below are
+            # the fallback shown on first render.
             # ----------------------------------------------------------- #
-            if snapshot["status"] == "ok":
-                Separator()
-                Text("Normalized Performance (% from start)")
-                LineChart(
-                    data=snapshot["performance"],  # type: ignore[arg-type]
-                    series=[
-                        ChartSeries(data_key=symbol, label=symbol)  # type: ignore[call-arg]
-                        for symbol in snapshot["performance_series"]
-                    ],
-                    x_axis="date",  # type: ignore[call-arg]
-                    show_legend=True,  # type: ignore[call-arg]
-                    show_dots=False,  # type: ignore[call-arg]
-                )
-
-                Separator()
-                Text("Return Correlation")
-                if snapshot["correlation_note"]:
-                    Text(snapshot["correlation_note"])
-                DataTable(
-                    columns=[DataTableColumn(key="ticker", header="Ticker")]
-                    + [
-                        DataTableColumn(key=symbol, header=symbol, format="number:2")
-                        for symbol in snapshot["correlation_columns"]
-                    ],
-                    rows=snapshot["correlation_matrix"],  # type: ignore[arg-type]
-                )
-
-                Separator()
-                Text("Key Stats")
-                DataTable(
-                    columns=[
-                        DataTableColumn(key="symbol", header="Symbol"),
-                        DataTableColumn(
-                            key="latest_close",
-                            header="Latest Close",
-                            format="currency",
-                        ),
-                        DataTableColumn(
-                            key="period_return_pct",
-                            header="Period Return %",
-                            format="number:2",
-                        ),
-                        DataTableColumn(
-                            key="annualized_volatility_pct",
-                            header="Annualized Volatility %",
-                            format="number:2",
-                        ),
-                        DataTableColumn(
-                            key="max_drawdown_pct",
-                            header="Max Drawdown %",
-                            format="number:2",
-                        ),
-                        DataTableColumn(
-                            key="best_day_pct", header="Best Day %", format="number:2"
-                        ),
-                        DataTableColumn(
-                            key="worst_day_pct", header="Worst Day %", format="number:2"
-                        ),
-                    ],
-                    rows=snapshot["stats"],  # type: ignore[arg-type]
-                )
+            with Slot("results"):
+                _results_view(snapshot)
 
     return app
