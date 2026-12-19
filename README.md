@@ -7,8 +7,8 @@ portfolio tracker, or a multi‑ticker comparison — and get back a real charte
 (powered by [prefab‑ui](https://pypi.org/project/prefab-ui/)), not a wall of text.
 
 Market data comes from [yfinance](https://pypi.org/project/yfinance/) (Yahoo
-Finance). No API keys, no database — portfolio holdings live in memory for the
-session, and the compare list is saved to a small JSON file.
+Finance). No API keys, no database — your portfolio holdings and compare list
+are saved to small JSON files, so they survive restarts.
 
 ![Price history dashboard rendered in the Claude desktop app](images/stock_mcp_1.png)
 
@@ -54,8 +54,9 @@ This is the part to understand for a good demo.
   *see* it rendered you need an MCP client that supports interactive UI / "apps"
   (the Claude desktop app is the target here).
 - **The data‑returning functions are UI‑only.** Inside the portfolio and compare
-  apps there are backend tools — `add_holding`, `remove_holding`, `add_ticker`,
-  `remove_ticker`, `search_tickers` — that return plain data (dicts/lists). These
+  apps there are backend tools — `add_holding`, `remove_holding`,
+  `get_portfolio`, `add_ticker`, `remove_ticker`, `get_snapshot`,
+  `search_tickers` — that return plain data (dicts/lists). These
   are **not exposed to Claude**; they are invoked by the dashboard itself when you
   click "Add", "Remove", or "Search", and their results flow back into the UI to
   update P&L, allocation, correlations, etc. You won't see them as text replies.
@@ -208,8 +209,8 @@ to expect on screen.
   tickers, and remove positions. Each action calls a UI‑only backend
   (`add_holding` / `remove_holding` / `search_tickers`) that returns updated data
   *to the dashboard* — live total value, total P&L, P&L %, and per‑holding
-  allocation update in place. Holdings are in‑memory for the session (reset on
-  restart — by design).
+  allocation (including the allocation chart) update in place. Holdings are
+  saved to disk, so they're still there after a restart or in a new chat.
 
 ### 4. Compare dashboard → interactive app
 
@@ -309,7 +310,8 @@ StockMCPService/
 │   └── technical_analysis.py   # @mcp.tool(app=True) technical_analysis
 ├── ui/
 │   ├── portfolio.py            # FastMCPApp: portfolio_dashboard (+ UI-only backends)
-│   └── compare.py              # FastMCPApp: compare_dashboard (+ UI-only backends)
+│   ├── compare.py              # FastMCPApp: compare_dashboard (+ UI-only backends)
+│   └── _saved_state.py         # JSON save files shared by both dashboards
 ├── tests/                      # pytest suite + conftest network guard
 ├── images/                     # screenshots used in this README
 ├── pyproject.toml              # deps + tooling config
@@ -320,17 +322,21 @@ StockMCPService/
 
 ## Notes & constraints
 
-- **Portfolio holdings are in‑memory:** they reset when the server restarts. This
-  is intentional (a demo of FastMCP + prefab‑ui interaction patterns).
-- **The compare list is saved to disk** at `~/.stock_mcp/compare.json` (override
-  with the `STOCK_MCP_COMPARE_FILE` environment variable). It survives restarts,
-  and it is shared by every server process: Claude Desktop can start more than
-  one copy of the server, and each copy has its own memory. Delete the file to
-  start over. Writes are "last write wins", which is fine for one person.
+- **Your portfolio and compare list are saved to disk:**
+
+  | What | File | Override with |
+  |---|---|---|
+  | Portfolio holdings | `~/.stock_mcp/portfolio.json` | `STOCK_MCP_PORTFOLIO_FILE` |
+  | Compare list | `~/.stock_mcp/compare.json` | `STOCK_MCP_COMPARE_FILE` |
+
+  They survive restarts, and they are shared by every server process: Claude
+  Desktop can start more than one copy of the server, and each copy has its own
+  memory. Delete a file to start over. Writes are "last write wins", which is
+  fine for one person.
 - **Dashboards refresh themselves when they load.** A host reloads a widget from
   the tool result it stored when the widget was first drawn (for example when you
-  switch to another chat and back), so the compare dashboard re‑fetches the
-  saved list on mount rather than showing that original, possibly empty, list.
+  switch to another chat and back), so both dashboards re‑fetch from the server
+  on mount rather than showing that original, possibly empty, state.
 - **Restart Claude after changing the server code, and test in a new chat.** A
   dashboard already in a chat keeps the layout it was first drawn with.
 - **No secrets:** no auth, no API keys. yfinance is the only external dependency.

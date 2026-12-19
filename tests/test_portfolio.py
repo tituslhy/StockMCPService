@@ -10,6 +10,7 @@ so they are called directly here with no MCP context.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -26,6 +27,7 @@ from ui.portfolio import (
     _fetch_latest_price,
     _portfolio_snapshot,
     add_holding,
+    get_portfolio,
     portfolio_dashboard,
     remove_holding,
     reset_portfolio,
@@ -34,8 +36,12 @@ from ui.portfolio import (
 
 
 @pytest.fixture(autouse=True)
-def _clean_portfolio() -> object:
-    """Ensure `_HOLDINGS` is empty before and after every test."""
+def _clean_portfolio(_isolated_portfolio_file: Path) -> object:
+    """Ensure `_HOLDINGS` is empty before and after every test.
+
+    Depends on the conftest file isolation so `reset_portfolio` only ever
+    deletes the per-test temp file, never a real saved portfolio.
+    """
     reset_portfolio()
     yield
     reset_portfolio()
@@ -426,3 +432,227 @@ def test_portfolio_dashboard_renders_with_price_error() -> None:
     serialized = json.dumps(rendered)
 
     assert '"variant": "destructive"' in serialized
+
+
+# --------------------------------------------------------------------------- #
+# Dashboard wiring: live chart, trend, search badges
+# --------------------------------------------------------------------------- #
+
+
+def _find_node(node: object, predicate: object) -> dict | None:
+    """Depth-first search of a serialized tree for the first matching dict."""
+    if isinstance(node, dict):
+        if predicate(node):  # type: ignore[operator]
+            return node
+        for value in node.values():
+            found = _find_node(value, predicate)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_node(item, predicate)
+            if found is not None:
+                return found
+    return None
+
+
+def test_snapshot_includes_allocation_points() -> None:
+    with patch_fetch_by_symbol({"AAPL": 100.0, "MSFT": 300.0}):
+        add_holding("AAPL", 3, 100)
+        snapshot = add_holding("MSFT", 1, 300)
+
+    assert snapshot["allocation"] == [
+        {"symbol": "AAPL", "allocation_pct": 50.0},
+        {"symbol": "MSFT", "allocation_pct": 50.0},
+    ]
+
+
+def test_snapshot_allocation_is_zero_for_unpriced_holding() -> None:
+    with patch("ui.portfolio.fetch_ohlcv", side_effect=TickerNotFoundError("No data.")):
+        snapshot = add_holding("AAPL", 1, 100)
+
+    assert snapshot["allocation"] == [{"symbol": "AAPL", "allocation_pct": 0.0}]
+
+
+def test_allocation_chart_reads_from_state_not_render_time_snapshot() -> None:
+    """The chart must follow Add/Remove, not stay frozen at first render."""
+    rendered = _to_json(portfolio_dashboard())
+    chart = _find_node(rendered, lambda n: n.get("type") == "BarChart")
+    assert chart is not None, "allocation BarChart missing"
+    assert chart["data"] == "{{ portfolio.allocation }}"
+
+
+def test_total_pnl_arrow_follows_state() -> None:
+    """The P&L arrow comes from a state-bound delta, not a fixed trend.
+
+    Prefab's renderer only draws the arrow when `delta` is set, and infers
+    up/down from its sign; a fixed `trend` alone draws nothing.
+    """
+    rendered = _to_json(portfolio_dashboard())
+    metric = _find_node(
+        rendered,
+        lambda n: n.get("type") == "Metric" and n.get("label") == "Total P&L",
+    )
+    assert metric is not None, "Total P&L metric missing"
+    assert "portfolio.total_pnl_pct" in metric["delta"]
+    assert "trend" not in metric
+
+
+def test_dashboard_search_results_show_status_not_just_symbol() -> None:
+    """A not-found search must not render like a found one (plain badge)."""
+    rendered = _to_json(portfolio_dashboard())
+    loop = _find_node(
+        rendered,
+        lambda n: n.get("type") == "ForEach" and n.get("key") == "search_results",
+    )
+    assert loop is not None, "search_results ForEach missing"
+
+    (condition,) = loop["children"]
+    (found_case,) = condition["cases"]
+    assert "status == 'found'" in found_case["when"]
+    (found_badge,) = found_case["children"]
+    assert found_badge["variant"] == "success"
+    assert "message" in found_badge["label"]
+
+    (missing_badge,) = condition["else"]
+    assert missing_badge["variant"] == "destructive"
+    assert "message" in missing_badge["label"]
+
+
+def test_dashboard_refreshes_from_server_on_mount() -> None:
+    rendered = _to_json(portfolio_dashboard())
+    root_mount = _find_node(rendered, lambda n: "onMount" in n)
+    assert root_mount is not None, "dashboard has no onMount action"
+
+    action = root_mount["onMount"]
+    assert action["action"] == "toolCall"
+    assert action["tool"].endswith("get_portfolio")
+    assert [a["action"] for a in action["onSuccess"]] == ["setState"]
+    assert action["onSuccess"][0]["key"] == "portfolio"
+
+
+# --------------------------------------------------------------------------- #
+# Saved holdings (JSON file)
+# --------------------------------------------------------------------------- #
+
+
+def _saved_holdings(path: Path) -> list[dict[str, Any]]:
+    return json.loads(path.read_text(encoding="utf-8"))["holdings"]
+
+
+def test_add_and_remove_are_saved_to_file(_isolated_portfolio_file: Path) -> None:
+    with patch_fetch(150.0):
+        add_holding("aapl", 10, 100)
+        add_holding("MSFT", 2, 50)
+    assert _saved_holdings(_isolated_portfolio_file) == [
+        {"symbol": "AAPL", "quantity": 10.0, "cost_basis": 100.0},
+        {"symbol": "MSFT", "quantity": 2.0, "cost_basis": 50.0},
+    ]
+
+    with patch_fetch(150.0):
+        remove_holding("AAPL")
+    assert _saved_holdings(_isolated_portfolio_file) == [
+        {"symbol": "MSFT", "quantity": 2.0, "cost_basis": 50.0},
+    ]
+
+
+def test_removing_a_missing_holding_does_not_write_the_file(
+    _isolated_portfolio_file: Path,
+) -> None:
+    remove_holding("AAPL")
+    assert not _isolated_portfolio_file.exists()
+
+
+def test_saved_holdings_survive_a_restart() -> None:
+    """A new process starts with an empty in-memory dict but reads the file."""
+    with patch_fetch(150.0):
+        add_holding("AAPL", 10, 100)
+
+        _HOLDINGS.clear()  # simulate a fresh server process
+
+        snapshot = get_portfolio()
+
+    assert [h["symbol"] for h in snapshot["holdings"]] == ["AAPL"]
+    assert snapshot["holdings"][0]["quantity"] == 10.0
+    assert snapshot["holdings"][0]["cost_basis"] == 100.0
+
+
+def test_changes_from_another_process_are_picked_up(
+    _isolated_portfolio_file: Path,
+) -> None:
+    """Claude Desktop may run two server copies; both share the file."""
+    with patch_fetch(150.0):
+        add_holding("AAPL", 10, 100)
+        # Another server process saves a different portfolio meanwhile.
+        _isolated_portfolio_file.write_text(
+            json.dumps(
+                {"holdings": [{"symbol": "NVDA", "quantity": 1, "cost_basis": 90}]}
+            ),
+            encoding="utf-8",
+        )
+        snapshot = add_holding("MSFT", 2, 50)
+
+    assert [h["symbol"] for h in snapshot["holdings"]] == ["NVDA", "MSFT"]
+    assert [h["symbol"] for h in _saved_holdings(_isolated_portfolio_file)] == [
+        "NVDA",
+        "MSFT",
+    ]
+
+
+@pytest.mark.parametrize(
+    "contents",
+    ["not json at all", "[]", '{"holdings": "AAPL"}', '{"other": []}'],
+)
+def test_unreadable_or_malformed_file_is_treated_as_empty(
+    _isolated_portfolio_file: Path, contents: str
+) -> None:
+    _isolated_portfolio_file.write_text(contents, encoding="utf-8")
+
+    snapshot = get_portfolio()
+
+    assert snapshot["holdings"] == []
+    assert snapshot["total_market_value"] == 0.0
+
+
+def test_invalid_saved_entries_are_skipped(_isolated_portfolio_file: Path) -> None:
+    good = {"symbol": "aapl", "quantity": 10, "cost_basis": 100}
+    _isolated_portfolio_file.write_text(
+        json.dumps(
+            {
+                "holdings": [
+                    good,
+                    {"symbol": "AAPL", "quantity": 99, "cost_basis": 1},  # repeat
+                    {"symbol": "???", "quantity": 1, "cost_basis": 1},  # bad symbol
+                    {"symbol": "MSFT", "quantity": 0, "cost_basis": 1},  # qty <= 0
+                    {"symbol": "TSLA", "quantity": 1, "cost_basis": -5},  # cost < 0
+                    {"symbol": "NVDA", "quantity": True, "cost_basis": 1},  # bool
+                    {"symbol": "AMD", "quantity": "1", "cost_basis": 1},  # string
+                    "AMZN",  # not an object
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with patch_fetch(150.0):
+        snapshot = get_portfolio()
+
+    assert [
+        (h["symbol"], h["quantity"], h["cost_basis"]) for h in snapshot["holdings"]
+    ] == [("AAPL", 10.0, 100.0)]
+
+
+def test_failed_save_is_logged_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    # The save path's parent is a file, so creating the directory fails.
+    monkeypatch.setenv("STOCK_MCP_PORTFOLIO_FILE", str(blocker / "portfolio.json"))
+
+    with patch_fetch(150.0):
+        snapshot = add_holding("AAPL", 1, 100)
+
+    assert [h["symbol"] for h in snapshot["holdings"]] == ["AAPL"]
+    assert "Could not save portfolio file" in caplog.text
+    assert not list(tmp_path.glob("*.tmp"))

@@ -18,11 +18,8 @@ a time, not for many users.
 
 from __future__ import annotations
 
-import contextlib
-import json
 import logging
 import math
-import os
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -56,6 +53,13 @@ from tools._data import (
     TickerNotFoundError,
     fetch_ohlcv,
     validate_ticker,
+)
+from ui._saved_state import (
+    DEFAULT_DIR,
+    delete_saved,
+    load_saved,
+    save_atomic,
+    saved_file,
 )
 
 __all__ = [
@@ -115,7 +119,7 @@ _COMPARE_SET: list[str] = []
 STATE_FILE_ENV: str = "STOCK_MCP_COMPARE_FILE"
 
 #: Default save location for the compare set.
-DEFAULT_STATE_FILE: Path = Path.home() / ".stock_mcp" / "compare.json"
+DEFAULT_STATE_FILE: Path = DEFAULT_DIR / "compare.json"
 
 #: Default lookback window (in days) used when computing the compare
 #: snapshot. The effective range is always resolved at call-time relative
@@ -129,8 +133,7 @@ _SHORT_HORIZON_DAYS: int = 180
 
 def _state_file() -> Path:
     """Return where the compare set is saved (resolved at call time)."""
-    override = os.environ.get(STATE_FILE_ENV)
-    return Path(override) if override else DEFAULT_STATE_FILE
+    return saved_file(STATE_FILE_ENV, "compare.json")
 
 
 def _load_compare_set() -> None:
@@ -141,21 +144,11 @@ def _load_compare_set() -> None:
     or duplicate symbols in it are skipped.
     """
     path = _state_file()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        _COMPARE_SET.clear()
-        return
-    except (OSError, ValueError) as exc:
-        logger.warning("Ignoring unreadable compare file %s: %s", path, exc)
-        _COMPARE_SET.clear()
-        return
-
-    symbols = raw.get("symbols") if isinstance(raw, dict) else None
+    raw = load_saved(path, "compare")
+    symbols = raw.get("symbols") if raw is not None else []
     if not isinstance(symbols, list):
         logger.warning("Ignoring malformed compare file %s", path)
-        _COMPARE_SET.clear()
-        return
+        symbols = []
 
     loaded: list[str] = []
     for item in symbols:
@@ -171,25 +164,8 @@ def _load_compare_set() -> None:
 
 
 def _save_compare_set() -> None:
-    """Write `_COMPARE_SET` to the saved file.
-
-    Writes to a temporary file first and then renames it over the old one,
-    so a crash mid-write can't leave a half-written file. A failed save is
-    logged, not raised: the in-process list still works for this session.
-    """
-    path = _state_file()
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(
-            json.dumps({"symbols": list(_COMPARE_SET)}, indent=2), encoding="utf-8"
-        )
-        os.replace(tmp, path)
-    except OSError as exc:
-        logger.warning("Could not save compare file %s: %s", path, exc)
-        # Best-effort cleanup; it can fail for the same reason the save did.
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
+    """Write `_COMPARE_SET` to the saved file (see `save_atomic`)."""
+    save_atomic(_state_file(), {"symbols": list(_COMPARE_SET)}, "compare")
 
 
 def reset_compare() -> None:
@@ -200,8 +176,7 @@ def reset_compare() -> None:
     never touches a real saved list.
     """
     _COMPARE_SET.clear()
-    with contextlib.suppress(FileNotFoundError, NotADirectoryError):
-        _state_file().unlink()
+    delete_saved(_state_file())
 
 
 compare_app: FastMCPApp = FastMCPApp("Compare")

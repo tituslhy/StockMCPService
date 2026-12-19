@@ -1,19 +1,29 @@
 """Interactive portfolio tracker app.
 
 Exposes a `FastMCPApp` ("Portfolio") that lets a user add/remove holdings,
-search for tickers, and view live market value, P&L, and allocation. Holdings
-are held **in memory only** for the lifetime of the process -- there is no
-persistence by design, and this module is not thread-safe (a single shared
-`dict` is mutated directly by backend tool calls).
+search for tickers, and view live market value, P&L, and allocation.
+
+Holdings are saved to a small JSON file (see `_state_file`) so they survive
+server restarts, and so every server process the host starts (Claude Desktop
+may start more than one) sees the same portfolio. The file is re-read on
+every tool call. The dashboard also refreshes itself from the server when it
+mounts, because a host reloads a widget from the tool result it stored when
+the widget was first rendered.
+
+Concurrency is "last write wins", and this module is not thread-safe: fine
+for one person clicking one button at a time, not for many users.
 """
 
 from __future__ import annotations
 
-from typing import TypedDict
+import logging
+import math
+from pathlib import Path
+from typing import Any, TypedDict
 
 from fastmcp import FastMCPApp
 from prefab_ui import PrefabApp
-from prefab_ui.actions import SetState, ShowToast
+from prefab_ui.actions import Action, SetState, ShowToast
 from prefab_ui.actions.mcp import CallTool
 from prefab_ui.components import (
     Badge,
@@ -31,6 +41,13 @@ from prefab_ui.components.control_flow import Else, ForEach, If
 from prefab_ui.rx import RESULT, STATE
 
 from tools._data import InvalidTickerError, StockDataError, fetch_ohlcv, validate_ticker
+from ui._saved_state import (
+    DEFAULT_DIR,
+    delete_saved,
+    load_saved,
+    save_atomic,
+    saved_file,
+)
 
 
 class Holding(TypedDict):
@@ -56,10 +73,18 @@ class HoldingView(TypedDict):
     price_error: str | None
 
 
+class AllocationPoint(TypedDict):
+    """One bar of the allocation chart."""
+
+    symbol: str
+    allocation_pct: float
+
+
 class PortfolioSnapshot(TypedDict):
     """A full portfolio snapshot, returned by `_portfolio_snapshot`."""
 
     holdings: list[HoldingView]
+    allocation: list[AllocationPoint]
     total_market_value: float
     total_cost: float
     total_pnl: float
@@ -70,20 +95,89 @@ class PortfolioSnapshot(TypedDict):
 # Module state
 # --------------------------------------------------------------------------- #
 
-#: In-memory holdings, keyed by normalized ticker symbol.
-#:
-#: NOTE: This is module-level, in-memory, and NOT thread-safe. It is
-#: intentionally non-persistent -- holdings reset whenever the process
-#: restarts. This is by design for a single-session demo app.
+logger = logging.getLogger(__name__)
+
+#: Holdings keyed by normalized ticker symbol. This is the in-process copy
+#: of the saved file: call `_load_holdings()` before reading it and
+#: `_save_holdings()` after changing it. Not thread-safe.
 _HOLDINGS: dict[str, Holding] = {}
+
+#: Environment variable that overrides where the holdings are saved.
+#: The test suite points it at a temporary directory.
+STATE_FILE_ENV: str = "STOCK_MCP_PORTFOLIO_FILE"
+
+#: Default save location for the holdings.
+DEFAULT_STATE_FILE: Path = DEFAULT_DIR / "portfolio.json"
+
+
+def _state_file() -> Path:
+    """Return where the holdings are saved (resolved at call time)."""
+    return saved_file(STATE_FILE_ENV, "portfolio.json")
+
+
+def _as_number(value: Any) -> float | None:
+    """Return `value` as a finite float, or `None` (bools are rejected)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _load_holdings() -> None:
+    """Refresh `_HOLDINGS` in place from the saved file.
+
+    A missing file means an empty portfolio. An unreadable or malformed file
+    is logged and treated as empty rather than crashing the dashboard.
+    Entries with an invalid symbol, a quantity that isn't positive, or a
+    negative cost basis are skipped, as are repeated symbols (the first one
+    wins).
+    """
+    path = _state_file()
+    raw = load_saved(path, "portfolio")
+    entries = raw.get("holdings") if raw is not None else []
+    if not isinstance(entries, list):
+        logger.warning("Ignoring malformed portfolio file %s", path)
+        entries = []
+
+    loaded: dict[str, Holding] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("symbol"), str):
+            continue
+        try:
+            symbol = validate_ticker(entry["symbol"])
+        except InvalidTickerError:
+            continue
+        quantity = _as_number(entry.get("quantity"))
+        cost_basis = _as_number(entry.get("cost_basis"))
+        if quantity is None or quantity <= 0 or cost_basis is None or cost_basis < 0:
+            continue
+        if symbol not in loaded:
+            loaded[symbol] = Holding(
+                symbol=symbol, quantity=quantity, cost_basis=cost_basis
+            )
+
+    _HOLDINGS.clear()
+    _HOLDINGS.update(loaded)
+
+
+def _save_holdings() -> None:
+    """Write `_HOLDINGS` to the saved file (see `save_atomic`)."""
+    save_atomic(
+        _state_file(),
+        {"holdings": [dict(holding) for holding in _HOLDINGS.values()]},
+        "portfolio",
+    )
 
 
 def reset_portfolio() -> None:
-    """Clear all holdings.
+    """Clear all holdings and delete their saved file.
 
-    Test helper only -- not exposed as an `@app.tool()`.
+    Test helper only -- not exposed as an `@app.tool()`. The test suite
+    points `STOCK_MCP_PORTFOLIO_FILE` at a temporary directory first, so
+    this never touches a real saved portfolio.
     """
     _HOLDINGS.clear()
+    delete_saved(_state_file())
 
 
 portfolio_app: FastMCPApp = FastMCPApp("Portfolio")
@@ -191,6 +285,12 @@ def _portfolio_snapshot() -> PortfolioSnapshot:
 
     return PortfolioSnapshot(
         holdings=views,
+        allocation=[
+            AllocationPoint(
+                symbol=view["symbol"], allocation_pct=view["allocation_pct"] or 0.0
+            )
+            for view in views
+        ],
         total_market_value=round(float(total_market_value), 2),
         total_cost=round(float(total_cost), 2),
         total_pnl=round(float(total_pnl), 2),
@@ -234,6 +334,7 @@ def add_holding(symbol: str, quantity: float, cost_basis: float) -> PortfolioSna
     quantity = float(quantity)
     cost_basis = float(cost_basis)
 
+    _load_holdings()
     existing = _HOLDINGS.get(normalized)
     if existing is not None:
         old_quantity = existing["quantity"]
@@ -251,6 +352,7 @@ def add_holding(symbol: str, quantity: float, cost_basis: float) -> PortfolioSna
         _HOLDINGS[normalized] = Holding(
             symbol=normalized, quantity=quantity, cost_basis=cost_basis
         )
+    _save_holdings()
 
     return _portfolio_snapshot()
 
@@ -270,7 +372,26 @@ def remove_holding(symbol: str) -> PortfolioSnapshot:
         InvalidTickerError: If `symbol` has an invalid format.
     """
     normalized = validate_ticker(symbol)
-    _HOLDINGS.pop(normalized, None)
+    _load_holdings()
+    if _HOLDINGS.pop(normalized, None) is not None:
+        _save_holdings()
+    return _portfolio_snapshot()
+
+
+@portfolio_app.tool()
+def get_portfolio() -> PortfolioSnapshot:
+    """Return the snapshot for the saved holdings (UI-only backend tool).
+
+    The dashboard calls this when it mounts. A host reloads a widget from
+    the tool result it stored when the widget was first rendered (e.g. when
+    you switch to another chat and back), so without this the widget would
+    show those original, possibly empty, holdings while the server holds
+    the current ones.
+
+    Returns:
+        The current `PortfolioSnapshot`.
+    """
+    _load_holdings()
     return _portfolio_snapshot()
 
 
@@ -320,6 +441,15 @@ def search_tickers(query: str) -> list[dict[str, str]]:
     ]
 
 
+def _on_snapshot() -> list[Action]:
+    """Actions to run after a tool returns a fresh `PortfolioSnapshot`.
+
+    Every part of the dashboard (metrics, holdings list, allocation chart)
+    reads from the `portfolio` state, so updating it is enough.
+    """
+    return [SetState("portfolio", RESULT)]
+
+
 # --------------------------------------------------------------------------- #
 # UI entry point
 # --------------------------------------------------------------------------- #
@@ -335,9 +465,16 @@ def portfolio_dashboard() -> PrefabApp:
         and an allocation bar chart. Renders correctly for both empty and
         populated portfolios.
     """
+    _load_holdings()
     snapshot = _portfolio_snapshot()
 
-    with PrefabApp(state={"portfolio": snapshot, "search_results": []}) as app:
+    with PrefabApp(
+        state={"portfolio": snapshot, "search_results": []},
+        # The host may later reload this widget from the result stored now
+        # (switching chats and back), which would show this snapshot again.
+        # Re-fetching on mount brings it up to date with the saved holdings.
+        on_mount=CallTool(get_portfolio, on_success=_on_snapshot()),
+    ) as app:
         with Column(gap=4, css_class="p-6"):
             # ----------------------------------------------------------- #
             # Add holding form
@@ -369,7 +506,7 @@ def portfolio_dashboard() -> PrefabApp:
                             "quantity": qty_in.rx,
                             "cost_basis": cost_in.rx,
                         },
-                        on_success=SetState("portfolio", RESULT),
+                        on_success=_on_snapshot(),
                         on_error=ShowToast("{{ $error }}", variant="error"),  # type: ignore[call-arg]
                     ),
                 )
@@ -393,7 +530,12 @@ def portfolio_dashboard() -> PrefabApp:
                     ),
                 )
             with ForEach("search_results") as result:
-                Badge(result.symbol)  # type: ignore[attr-defined,call-overload]
+                # Show the server's message, coloured by status, so a ticker
+                # with no data doesn't look the same as one that was found.
+                with If(result.status == "found"):  # type: ignore[attr-defined]
+                    Badge(result.message, variant="success")  # type: ignore[attr-defined,call-overload]
+                with Else():
+                    Badge(result.message, variant="destructive")  # type: ignore[attr-defined,call-overload]
 
             Separator()
 
@@ -409,10 +551,14 @@ def portfolio_dashboard() -> PrefabApp:
                     label="Total Cost",
                     value=STATE.portfolio.total_cost.currency(),  # type: ignore[call-arg]
                 )
+                # The renderer only draws the up/down arrow when `delta` is
+                # set, and infers its direction from the delta's sign. Bind
+                # it to state so the arrow follows every Add/Remove (a fixed
+                # `trend` would stay frozen at the first render).
                 Metric(
                     label="Total P&L",
                     value=STATE.portfolio.total_pnl.currency(),  # type: ignore[call-arg]
-                    trend="up" if snapshot["total_pnl"] >= 0 else "down",
+                    delta=STATE.portfolio.total_pnl_pct.number(2) + "%",  # type: ignore[call-arg]
                 )
                 Metric(
                     label="Total P&L %",
@@ -465,7 +611,8 @@ def portfolio_dashboard() -> PrefabApp:
                                 on_click=CallTool(
                                     remove_holding,
                                     arguments={"symbol": holding.symbol},  # type: ignore[attr-defined]
-                                    on_success=SetState("portfolio", RESULT),
+                                    on_success=_on_snapshot(),
+                                    on_error=ShowToast("{{ $error }}", variant="error"),  # type: ignore[call-arg]
                                 ),
                             )
 
@@ -474,20 +621,15 @@ def portfolio_dashboard() -> PrefabApp:
             # ----------------------------------------------------------- #
             # Allocation chart
             #
-            # NOTE: No time-series AreaChart (stock-data-viz skill section
-            # 4) is rendered here -- holdings are in-memory only with no
-            # historical value series to plot. The "Total P&L %" Metric
-            # above serves as the yield/performance indicator instead.
+            # Bound to state (not the snapshot taken at render time), so
+            # the bars follow every Add/Remove.
+            #
+            # NOTE: No time-series AreaChart is rendered here -- holdings
+            # store no history of their value to plot. The "Total P&L %"
+            # Metric above serves as the performance indicator instead.
             # ----------------------------------------------------------- #
-            allocation_data = [
-                {
-                    "symbol": view["symbol"],
-                    "allocation_pct": view["allocation_pct"] or 0.0,
-                }
-                for view in snapshot["holdings"]
-            ]
             BarChart(
-                data=allocation_data,
+                data=STATE.portfolio.allocation,
                 series=[ChartSeries(data_key="allocation_pct", label="Allocation %")],  # type: ignore[call-arg]
                 x_axis="symbol",  # type: ignore[call-arg]
                 show_legend=False,  # type: ignore[call-arg]

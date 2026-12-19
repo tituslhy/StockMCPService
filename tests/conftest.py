@@ -55,3 +55,14 @@ def _isolated_compare_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
     path = tmp_path / "compare.json"
     monkeypatch.setenv("STOCK_MCP_COMPARE_FILE", str(path))
     return path
+
+
+@pytest.fixture(autouse=True)
+def _isolated_portfolio_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Autouse guard: the portfolio holdings are saved to a per-test temp file.
+
+    Same reason as `_isolated_compare_file`, for `ui.portfolio`.
+    """
+    path = tmp_path / "portfolio.json"
+    monkeypatch.setenv("STOCK_MCP_PORTFOLIO_FILE", str(path))
+    return path

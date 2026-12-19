@@ -35,8 +35,11 @@ BACKEND_TOOL_NAMES: set[str] = {
     "add_holding",
     "remove_holding",
     "search_tickers",
+    "get_portfolio",
     "add_ticker",
     "remove_ticker",
+    "get_snapshot",
+    "render_results",
 }
 
 
