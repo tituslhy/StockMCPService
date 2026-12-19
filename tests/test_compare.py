@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 from datetime import date, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
@@ -26,7 +27,9 @@ from ui.compare import (
     _ticker_stats,
     add_ticker,
     compare_dashboard,
+    get_snapshot,
     remove_ticker,
+    render_results,
     reset_compare,
     search_tickers,
 )
@@ -51,7 +54,7 @@ def _make_close_df(closes: list[float], dates: pd.DatetimeIndex) -> pd.DataFrame
 
 
 @pytest.fixture(autouse=True)
-def _clean_compare() -> object:
+def _clean_compare(_isolated_compare_file: Path) -> object:
     """Reset state and forbid all live network access for every test.
 
     `add_ticker`/`remove_ticker` internally call `_compare_snapshot()`,
@@ -667,3 +670,227 @@ def test_compare_dashboard_renders_with_tickers() -> None:
 
     rendered = _to_json(app)
     json.dumps(rendered)  # must serialize without error
+
+
+# --------------------------------------------------------------------------- #
+# Reactive results (Slot + render_results)
+# --------------------------------------------------------------------------- #
+
+
+def _ok_snapshot(symbols: list[str]) -> dict:
+    """Build a real "ok" snapshot for `symbols` using mocked prices."""
+    dates = pd.date_range(end=pd.Timestamp(date.today()), periods=10, freq="D")
+    frames = {
+        sym: _make_close_df([100.0 + i * (n + 1) for i in range(10)], dates)
+        for n, sym in enumerate(symbols)
+    }
+
+    with patch(
+        "ui.compare.fetch_ohlcv", side_effect=lambda symbol, **_: frames[symbol]
+    ):
+        for sym in symbols:
+            snapshot = add_ticker(sym)
+    return dict(snapshot)
+
+
+def _collect_types(node: object) -> list[str]:
+    """Return every component `type` found anywhere in a serialized tree."""
+    found: list[str] = []
+    if isinstance(node, dict):
+        if isinstance(node.get("type"), str):
+            found.append(node["type"])
+        for value in node.values():
+            found.extend(_collect_types(value))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_collect_types(item))
+    return found
+
+
+def test_render_results_ok_snapshot_has_chart_and_tables() -> None:
+    snapshot = _ok_snapshot(["AAPL", "MSFT"])
+    assert snapshot["status"] == "ok"
+
+    rendered = _to_json(render_results(snapshot))  # type: ignore[arg-type]
+    json.dumps(rendered)
+
+    types = _collect_types(rendered)
+    assert types.count("LineChart") == 1
+    assert types.count("DataTable") == 2
+
+
+def test_render_results_follows_the_snapshot_symbols() -> None:
+    """Adding a ticker changes the chart series: the bug this tool fixes."""
+    two = _to_json(render_results(_ok_snapshot(["AAPL", "MSFT"])))  # type: ignore[arg-type]
+    reset_compare()
+    three = _to_json(render_results(_ok_snapshot(["AAPL", "MSFT", "NVDA"])))  # type: ignore[arg-type]
+
+    assert "NVDA" not in json.dumps(two)
+    assert "NVDA" in json.dumps(three)
+
+
+@pytest.mark.parametrize("symbols", [[], ["AAPL"]])
+def test_render_results_not_ok_renders_no_chart(symbols: list[str]) -> None:
+    dates = pd.date_range(end=pd.Timestamp(date.today()), periods=10, freq="D")
+    df = _make_close_df([100.0 + i for i in range(10)], dates)
+    with patch("ui.compare.fetch_ohlcv", return_value=df):
+        for sym in symbols:
+            snapshot = add_ticker(sym)
+        if not symbols:
+            snapshot = _compare_snapshot()
+    assert snapshot["status"] == "empty"
+
+    types = _collect_types(_to_json(render_results(snapshot)))
+    assert "LineChart" not in types
+    assert "DataTable" not in types
+
+
+def test_dashboard_wires_buttons_to_refresh_results_slot() -> None:
+    serialized = json.dumps(_to_json(compare_dashboard()))
+
+    assert '"type": "Slot"' in serialized
+    assert '"name": "results"' in serialized
+    assert "render_results" in serialized
+
+
+def _find_node(node: object, predicate: object) -> dict | None:
+    """Depth-first search of a serialized tree for the first matching dict."""
+    if isinstance(node, dict):
+        if predicate(node):  # type: ignore[operator]
+            return node
+        for value in node.values():
+            found = _find_node(value, predicate)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _find_node(item, predicate)
+            if found is not None:
+                return found
+    return None
+
+
+def test_dashboard_search_results_show_status_not_just_symbol() -> None:
+    """A not-found search must not render like a found one (plain badge)."""
+    rendered = _to_json(compare_dashboard())
+    loop = _find_node(
+        rendered,
+        lambda n: n.get("type") == "ForEach" and n.get("key") == "search_results",
+    )
+    assert loop is not None, "search_results ForEach missing"
+
+    (condition,) = loop["children"]
+    assert condition["type"] == "Condition"
+
+    # "found" -> green badge showing the backend's message.
+    (found_case,) = condition["cases"]
+    assert "status == 'found'" in found_case["when"]
+    (found_badge,) = found_case["children"]
+    assert found_badge["variant"] == "success"
+    assert "message" in found_badge["label"]
+
+    # anything else -> red badge showing the backend's message.
+    (missing_badge,) = condition["else"]
+    assert missing_badge["variant"] == "destructive"
+    assert "message" in missing_badge["label"]
+
+
+# --------------------------------------------------------------------------- #
+# Saved compare set (JSON file) + refresh on mount
+# --------------------------------------------------------------------------- #
+
+
+def _saved_symbols(path: Path) -> list[str]:
+    return json.loads(path.read_text(encoding="utf-8"))["symbols"]
+
+
+def test_add_and_remove_are_saved_to_file(_isolated_compare_file: Path) -> None:
+    add_ticker("aapl")
+    add_ticker("MSFT")
+    assert _saved_symbols(_isolated_compare_file) == ["AAPL", "MSFT"]
+
+    remove_ticker("AAPL")
+    assert _saved_symbols(_isolated_compare_file) == ["MSFT"]
+
+
+def test_saved_set_survives_a_restart() -> None:
+    """A new process starts with an empty in-memory list but reads the file."""
+    add_ticker("AAPL")
+    add_ticker("MSFT")
+
+    _COMPARE_SET.clear()  # simulate a fresh server process
+
+    snapshot = get_snapshot()
+    assert snapshot["symbols"] == ["AAPL", "MSFT"]
+
+
+def test_changes_from_another_process_are_picked_up(
+    _isolated_compare_file: Path,
+) -> None:
+    """Claude Desktop may run two server copies; both share the file."""
+    add_ticker("AAPL")
+    # Another server process saves a different list in the meantime.
+    _isolated_compare_file.write_text(
+        json.dumps({"symbols": ["NVDA", "AAPL"]}), encoding="utf-8"
+    )
+
+    snapshot = add_ticker("MSFT")
+
+    assert snapshot["symbols"] == ["NVDA", "AAPL", "MSFT"]
+    assert _saved_symbols(_isolated_compare_file) == ["NVDA", "AAPL", "MSFT"]
+
+
+@pytest.mark.parametrize(
+    "contents",
+    ["not json at all", '["AAPL"]', '{"symbols": "AAPL"}', '{"other": []}'],
+)
+def test_unreadable_or_malformed_file_is_treated_as_empty(
+    _isolated_compare_file: Path, contents: str
+) -> None:
+    _isolated_compare_file.write_text(contents, encoding="utf-8")
+
+    snapshot = get_snapshot()
+
+    assert snapshot["symbols"] == []
+    assert snapshot["status"] == "empty"
+
+
+def test_invalid_and_duplicate_saved_symbols_are_skipped(
+    _isolated_compare_file: Path,
+) -> None:
+    _isolated_compare_file.write_text(
+        json.dumps({"symbols": ["aapl", "AAPL", "???", 42, "msft"]}),
+        encoding="utf-8",
+    )
+
+    assert get_snapshot()["symbols"] == ["AAPL", "MSFT"]
+
+
+def test_failed_save_is_logged_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    # The save path's parent is a file, so creating the directory fails.
+    monkeypatch.setenv("STOCK_MCP_COMPARE_FILE", str(blocker / "compare.json"))
+
+    snapshot = add_ticker("AAPL")
+
+    assert snapshot["symbols"] == ["AAPL"]  # still works for this session
+    assert "Could not save compare file" in caplog.text
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_dashboard_refreshes_from_server_on_mount() -> None:
+    rendered = _to_json(compare_dashboard())
+    root_mount = _find_node(rendered, lambda n: "onMount" in n)
+    assert root_mount is not None, "dashboard has no onMount action"
+
+    action = root_mount["onMount"]
+    assert action["action"] == "toolCall"
+    assert action["tool"].endswith("get_snapshot")
+
+    # Same refresh path as Add/Remove: update state, then rebuild the results.
+    on_success = action["onSuccess"]
+    assert [a["action"] for a in on_success] == ["setState", "toolCall"]
+    assert on_success[1]["tool"].endswith("render_results")

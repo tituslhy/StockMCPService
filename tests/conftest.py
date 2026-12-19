@@ -21,6 +21,7 @@ Layering:
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -41,3 +42,16 @@ def _block_live_network() -> Iterator[None]:
     """Autouse guard: no test may reach the real yfinance boundary."""
     with patch("tools._data.yf.Ticker", side_effect=_blocked_ticker):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _isolated_compare_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Autouse guard: the compare set is saved to a per-test temp file.
+
+    `ui.compare` saves the compare set to disk. Without this, tests would
+    read and overwrite (and `reset_compare` would delete) the user's real
+    saved list.
+    """
+    path = tmp_path / "compare.json"
+    monkeypatch.setenv("STOCK_MCP_COMPARE_FILE", str(path))
+    return path
