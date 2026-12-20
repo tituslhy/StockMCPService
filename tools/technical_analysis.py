@@ -14,6 +14,7 @@ from typing import Any, Literal
 import pandas as pd
 import ta
 from fastmcp import FastMCP
+from fastmcp.tools.tool import ToolResult
 from prefab_ui import PrefabApp
 from prefab_ui.components import (
     Badge,
@@ -27,6 +28,7 @@ from prefab_ui.components import (
 from prefab_ui.components.charts import BarChart, ChartSeries, LineChart
 
 from tools._data import StockDataError, TickerNotFoundError, fetch_ohlcv
+from tools._results import tool_failure_message, ui_with_message
 
 #: Default number of days to look back when no `start` date is provided.
 DEFAULT_LOOKBACK_DAYS: int = 250
@@ -349,14 +351,15 @@ def _latest_metrics(df: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-def _render_error_app(message: str) -> PrefabApp:
-    """Render an error-state Prefab app.
+def _render_error_app(message: str) -> ToolResult:
+    """Render an error-state result.
 
     Args:
         message: Human-readable error message to display.
 
     Returns:
-        A `PrefabApp` showing a destructive badge and the error message.
+        A `ToolResult` rendering a destructive badge and the error message
+        for the user, with text content telling the model the call failed.
     """
     with PrefabApp() as app:
         with Column(gap=4, css_class="p-6"):
@@ -364,11 +367,11 @@ def _render_error_app(message: str) -> PrefabApp:
                 with Column(gap=2):
                     Badge("Unable to load technical analysis", variant="destructive")
                     Text(message)
-    return app
+    return ui_with_message(app, tool_failure_message("technical_analysis", message))
 
 
-def _render_insufficient_data_app(ticker: str, row_count: int) -> PrefabApp:
-    """Render an insufficient-data-state Prefab app.
+def _render_insufficient_data_app(ticker: str, row_count: int) -> ToolResult:
+    """Render an insufficient-data-state result.
 
     Args:
         ticker: Ticker symbol requested by the caller (used in the
@@ -376,8 +379,9 @@ def _render_insufficient_data_app(ticker: str, row_count: int) -> PrefabApp:
         row_count: Number of trading-day rows actually available.
 
     Returns:
-        A `PrefabApp` showing a secondary (non-destructive) badge and a
-        message explaining the minimum data requirement.
+        A `ToolResult` rendering a secondary (non-destructive) badge and a
+        message explaining the minimum data requirement, with the same
+        explanation as text content for the model.
     """
     normalized_ticker = ticker.strip().upper()
     message = (
@@ -391,13 +395,13 @@ def _render_insufficient_data_app(ticker: str, row_count: int) -> PrefabApp:
                 with Column(gap=2):
                     Badge("Not enough data", variant="secondary")
                     Text(message)
-    return app
+    return ui_with_message(app, tool_failure_message("technical_analysis", message))
 
 
 @technical_analysis_mcp.tool(app=True)
 def technical_analysis(
     ticker: str, start: str | None = None, end: str | None = None
-) -> PrefabApp:
+) -> PrefabApp | ToolResult:
     """Render a technical analysis snapshot dashboard for a ticker.
 
     Args:
@@ -410,7 +414,8 @@ def technical_analysis(
         A `PrefabApp` showing latest indicator metrics, a price chart with
         Bollinger Band and moving-average overlays, an RSI sub-panel, and a
         MACD sub-panel. If the request fails or there is not enough data,
-        an error-state or insufficient-data-state app is returned instead.
+        a `ToolResult` is returned instead: it renders an error or
+        insufficient-data card and its text content tells the model why.
     """
     try:
         start_date, end_date = _resolve_date_range(start, end)

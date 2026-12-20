@@ -6,7 +6,7 @@ All yfinance access is mocked via `unittest.mock.patch` on
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -107,13 +107,45 @@ def test_validate_date_range_start_equal_end_raises() -> None:
         validate_date_range(same_day, same_day)
 
 
-def test_validate_date_range_future_end_raises() -> None:
-    today = date.today()
-    start = (today - timedelta(days=5)).isoformat()
-    tomorrow = (today + timedelta(days=1)).isoformat()
+def _frozen_utc_now(now: datetime) -> type[datetime]:
+    """Return a `datetime` subclass whose `now()` is pinned to `now`."""
 
-    with pytest.raises(InvalidDateRangeError):
-        validate_date_range(start, tomorrow)
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:  # type: ignore[override]
+            return now
+
+    return _FrozenDatetime
+
+
+def test_validate_date_range_end_more_than_a_day_past_utc_today_raises() -> None:
+    utc_today = datetime.now(timezone.utc).date()
+    start = (utc_today - timedelta(days=5)).isoformat()
+    too_far = (utc_today + timedelta(days=2)).isoformat()
+
+    with pytest.raises(InvalidDateRangeError, match="cannot be in the future"):
+        validate_date_range(start, too_far)
+
+
+def test_validate_date_range_allows_end_one_day_past_utc_today() -> None:
+    utc_today = datetime.now(timezone.utc).date()
+    start = utc_today - timedelta(days=5)
+    end = utc_today + timedelta(days=1)
+
+    assert validate_date_range(start.isoformat(), end.isoformat()) == (start, end)
+
+
+def test_validate_date_range_accepts_local_today_ahead_of_utc() -> None:
+    # 07:19 on 20 Dec in Singapore (UTC+8) is still 19 Dec in UTC. A client
+    # asking for data "up to today" sends end=2026-12-20; that must not be
+    # rejected as a future date.
+    utc_now = datetime(2026, 12, 19, 23, 19, tzinfo=timezone.utc)
+
+    with patch("tools._data.datetime", _frozen_utc_now(utc_now)):
+        start_date, end_date = validate_date_range("2026-06-20", "2026-12-20")
+
+    assert start_date == date(2026, 6, 20)
+    assert end_date == date(2026, 12, 20)
 
 
 def test_validate_date_range_bad_format_raises() -> None:

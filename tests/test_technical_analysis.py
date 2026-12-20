@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 import pytest
 import ta
+from fastmcp.tools.tool import ToolResult
+from mcp.types import TextContent
 
 from tools._data import InvalidTickerError, NetworkError, TickerNotFoundError
 from tools.technical_analysis import (
@@ -60,6 +62,20 @@ def _to_json(app: object) -> dict:
     result reused for all subsequent assertions.
     """
     return app.to_json()  # type: ignore[attr-defined,no-any-return]
+
+
+def _unpack_failure(result: object) -> tuple[str, str]:
+    """Split a failure `ToolResult` into (serialized UI JSON, model text).
+
+    Failure paths return a `ToolResult` so the model gets a text explanation
+    alongside the rendered error card.
+    """
+    assert isinstance(result, ToolResult)
+    assert result.structured_content is not None
+    text = " ".join(
+        block.text for block in result.content if isinstance(block, TextContent)
+    )
+    return json.dumps(result.structured_content), text
 
 
 # --------------------------------------------------------------------------- #
@@ -128,9 +144,11 @@ def test_short_series_renders_insufficient_data_app() -> None:
     df = _make_df(periods=10, end=today)
 
     with patch("tools.technical_analysis.fetch_ohlcv", return_value=df):
-        app = technical_analysis("AAPL")
+        result = technical_analysis("AAPL")
 
-    serialized = json.dumps(_to_json(app))
+    serialized, model_text = _unpack_failure(result)
+    assert "technical_analysis failed" in model_text
+    assert "at least 35" in model_text
     assert '"variant": "destructive"' not in serialized
     assert "at least 35" in serialized or "need" in serialized.lower()
     assert "available" in serialized.lower()
@@ -235,9 +253,11 @@ def test_invalid_ticker_renders_error_app() -> None:
         "tools.technical_analysis.fetch_ohlcv",
         side_effect=InvalidTickerError("'???' is not a valid ticker symbol format."),
     ):
-        app = technical_analysis("???")
+        result = technical_analysis("???")
 
-    serialized = json.dumps(_to_json(app))
+    serialized, model_text = _unpack_failure(result)
+    assert "technical_analysis failed" in model_text
+    assert "is not a valid ticker symbol format" in model_text
     assert "is not a valid ticker symbol format" in serialized
     assert '"variant": "destructive"' in serialized
 
@@ -252,9 +272,11 @@ def test_no_data_renders_error_app() -> None:
         "tools.technical_analysis.fetch_ohlcv",
         side_effect=TickerNotFoundError("No data found for ticker 'AAPL'."),
     ):
-        app = technical_analysis("AAPL")
+        result = technical_analysis("AAPL")
 
-    serialized = json.dumps(_to_json(app))
+    serialized, model_text = _unpack_failure(result)
+    assert "technical_analysis failed" in model_text
+    assert "No data found for ticker 'AAPL'." in model_text
     assert "No data found for ticker 'AAPL'." in serialized
     assert '"variant": "destructive"' in serialized
 
@@ -269,9 +291,11 @@ def test_network_error_renders_error_app() -> None:
         "tools.technical_analysis.fetch_ohlcv",
         side_effect=NetworkError("A network error occurred while fetching data."),
     ):
-        app = technical_analysis("AAPL")
+        result = technical_analysis("AAPL")
 
-    serialized = json.dumps(_to_json(app))
+    serialized, model_text = _unpack_failure(result)
+    assert "technical_analysis failed" in model_text
+    assert "A network error occurred while fetching data." in model_text
     assert "A network error occurred while fetching data." in serialized
     assert '"variant": "destructive"' in serialized
 
@@ -283,10 +307,12 @@ def test_network_error_renders_error_app() -> None:
 
 def test_malformed_date_renders_error_without_fetch() -> None:
     with patch("tools.technical_analysis.fetch_ohlcv") as mock_fetch:
-        app = technical_analysis("AAPL", start="not-a-date")
+        result = technical_analysis("AAPL", start="not-a-date")
 
     mock_fetch.assert_not_called()
-    serialized = json.dumps(_to_json(app))
+    serialized, model_text = _unpack_failure(result)
+    assert "technical_analysis failed" in model_text
+    assert "Invalid date" in model_text
     assert "Invalid date" in serialized
     assert '"variant": "destructive"' in serialized
 
@@ -297,7 +323,7 @@ def test_malformed_date_renders_error_without_fetch() -> None:
 
 
 def test_default_date_range_is_relative_to_today() -> None:
-    today = date.today()
+    today = datetime.now(timezone.utc).date()
     df = _make_df(periods=85, end=today)
 
     with patch("tools.technical_analysis.fetch_ohlcv", return_value=df) as mock_fetch:

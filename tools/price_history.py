@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 import pandas as pd
 from fastmcp import FastMCP
+from fastmcp.tools.tool import ToolResult
 from prefab_ui import PrefabApp
 from prefab_ui.components import (
     Badge,
@@ -28,6 +29,7 @@ from prefab_ui.components import (
 from prefab_ui.components.charts import BarChart, ChartSeries, LineChart
 
 from tools._data import StockDataError, TickerNotFoundError, fetch_ohlcv
+from tools._results import tool_failure_message, ui_with_message
 
 #: Default number of days to look back when no `start` date is provided.
 DEFAULT_LOOKBACK_DAYS: int = 90
@@ -108,14 +110,15 @@ def _prepare_records(
     return df.to_dict(orient="records")
 
 
-def _render_error_app(message: str) -> PrefabApp:
-    """Render an error-state Prefab app.
+def _render_error_app(message: str) -> ToolResult:
+    """Render an error-state result.
 
     Args:
         message: Human-readable error message to display.
 
     Returns:
-        A `PrefabApp` showing a destructive badge and the error message.
+        A `ToolResult` rendering a destructive badge and the error message
+        for the user, with text content telling the model the call failed.
     """
     with PrefabApp() as app:
         with Column(gap=4, css_class="p-6"):
@@ -123,13 +126,13 @@ def _render_error_app(message: str) -> PrefabApp:
                 with Column(gap=2):
                     Badge("Unable to load price history", variant="destructive")
                     Text(message)
-    return app
+    return ui_with_message(app, tool_failure_message("price_history", message))
 
 
 @price_history_mcp.tool(app=True)
 def price_history(
     ticker: str, start: str | None = None, end: str | None = None
-) -> PrefabApp:
+) -> PrefabApp | ToolResult:
     """Render a price history dashboard for a ticker.
 
     Args:
@@ -141,7 +144,8 @@ def price_history(
     Returns:
         A `PrefabApp` showing summary metrics, a close-price line chart, a
         volume bar chart, and a sortable/searchable OHLCV table. If the
-        request fails, an error-state app is returned instead.
+        request fails, a `ToolResult` is returned instead: it renders an
+        error card and its text content tells the model why it failed.
     """
     try:
         start_date, end_date = _resolve_date_range(start, end)

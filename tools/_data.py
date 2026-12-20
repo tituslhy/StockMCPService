@@ -9,7 +9,7 @@ consistent across the service.
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import requests
@@ -59,6 +59,10 @@ OHLCV_COLUMNS: tuple[str, ...] = ("open", "high", "low", "close", "volume")
 
 #: Default per-request timeout (seconds) passed to `yfinance`.
 DEFAULT_TIMEOUT_SECONDS: float = 10.0
+
+#: How many days past UTC "today" an `end` date may be. Covers callers whose
+#: local date is already tomorrow in UTC terms (e.g. UTC+8 before 08:00).
+MAX_END_DATE_AHEAD_OF_UTC_DAYS: int = 1
 
 
 # --------------------------------------------------------------------------- #
@@ -168,8 +172,8 @@ def validate_date_range(
 
     Raises:
         InvalidDateRangeError: If either value cannot be parsed, if
-            `start >= end`, or if `end` is in the future (relative to
-            UTC "today").
+            `start >= end`, or if `end` is more than
+            `MAX_END_DATE_AHEAD_OF_UTC_DAYS` past UTC "today".
     """
     start_date = _coerce_to_date(start)
     end_date = _coerce_to_date(end)
@@ -180,8 +184,15 @@ def validate_date_range(
             f"end date ({end_date.isoformat()})."
         )
 
-    today = datetime.now(timezone.utc).date()
-    if end_date > today:
+    # Callers (e.g. an LLM client) often pass their *local* "today", which
+    # can be one calendar day ahead of UTC (anything east of UTC between
+    # local midnight and UTC midnight). Allow that one-day grace so "up to
+    # today" requests don't fail; yfinance's `end` is exclusive and has no
+    # bars for days that haven't happened, so the fetched data is unchanged.
+    latest_allowed_end = datetime.now(timezone.utc).date() + timedelta(
+        days=MAX_END_DATE_AHEAD_OF_UTC_DAYS
+    )
+    if end_date > latest_allowed_end:
         raise InvalidDateRangeError(
             f"End date ({end_date.isoformat()}) cannot be in the future."
         )

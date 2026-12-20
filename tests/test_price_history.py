@@ -8,12 +8,14 @@ OHLCV DataFrames use relative dates anchored to `date.today()`.
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 import pytest
+from fastmcp.tools.tool import ToolResult
+from mcp.types import TextContent
 
 from tools._data import InvalidTickerError, NetworkError, TickerNotFoundError
 from tools.price_history import DEFAULT_LOOKBACK_DAYS, price_history
@@ -42,6 +44,20 @@ def _to_json(app: object) -> dict:
     result reused for all subsequent assertions.
     """
     return app.to_json()  # type: ignore[attr-defined,no-any-return]
+
+
+def _unpack_failure(result: object) -> tuple[str, str]:
+    """Split a failure `ToolResult` into (serialized UI JSON, model text).
+
+    Failure paths return a `ToolResult` so the model gets a text explanation
+    alongside the rendered error card.
+    """
+    assert isinstance(result, ToolResult)
+    assert result.structured_content is not None
+    text = " ".join(
+        block.text for block in result.content if isinstance(block, TextContent)
+    )
+    return json.dumps(result.structured_content), text
 
 
 # --------------------------------------------------------------------------- #
@@ -171,9 +187,11 @@ def test_invalid_ticker_renders_error_app() -> None:
         "tools.price_history.fetch_ohlcv",
         side_effect=InvalidTickerError("'???' is not a valid ticker symbol format."),
     ):
-        app = price_history("???")
+        result = price_history("???")
 
-    serialized = json.dumps(_to_json(app))
+    serialized, model_text = _unpack_failure(result)
+    assert "price_history failed" in model_text
+    assert "is not a valid ticker symbol format" in model_text
     assert "is not a valid ticker symbol format" in serialized
     assert '"variant": "destructive"' in serialized
 
@@ -188,9 +206,11 @@ def test_no_data_renders_error_app() -> None:
         "tools.price_history.fetch_ohlcv",
         side_effect=TickerNotFoundError("No data found for ticker 'AAPL'."),
     ):
-        app = price_history("AAPL")
+        result = price_history("AAPL")
 
-    serialized = json.dumps(_to_json(app))
+    serialized, model_text = _unpack_failure(result)
+    assert "price_history failed" in model_text
+    assert "No data found for ticker 'AAPL'." in model_text
     assert "No data found for ticker 'AAPL'." in serialized
     assert '"variant": "destructive"' in serialized
 
@@ -205,9 +225,11 @@ def test_network_error_renders_error_app() -> None:
         "tools.price_history.fetch_ohlcv",
         side_effect=NetworkError("A network error occurred while fetching data."),
     ):
-        app = price_history("AAPL")
+        result = price_history("AAPL")
 
-    serialized = json.dumps(_to_json(app))
+    serialized, model_text = _unpack_failure(result)
+    assert "price_history failed" in model_text
+    assert "A network error occurred while fetching data." in model_text
     assert "A network error occurred while fetching data." in serialized
     assert '"variant": "destructive"' in serialized
 
@@ -219,10 +241,12 @@ def test_network_error_renders_error_app() -> None:
 
 def test_malformed_date_renders_error_without_fetch() -> None:
     with patch("tools.price_history.fetch_ohlcv") as mock_fetch:
-        app = price_history("AAPL", start="not-a-date")
+        result = price_history("AAPL", start="not-a-date")
 
     mock_fetch.assert_not_called()
-    serialized = json.dumps(_to_json(app))
+    serialized, model_text = _unpack_failure(result)
+    assert "price_history failed" in model_text
+    assert "Invalid date" in model_text
     assert "Invalid date" in serialized
     assert '"variant": "destructive"' in serialized
 
@@ -233,7 +257,7 @@ def test_malformed_date_renders_error_without_fetch() -> None:
 
 
 def test_default_date_range_is_relative_to_today() -> None:
-    today = date.today()
+    today = datetime.now(timezone.utc).date()
     df = _make_df(periods=DEFAULT_LOOKBACK_DAYS + 1, end=today)
 
     with patch("tools.price_history.fetch_ohlcv", return_value=df) as mock_fetch:
